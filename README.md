@@ -49,6 +49,7 @@ environment variables; in addition:
 | `RGIS_SVG_PATHS` | colon-separated directories searched for relative SVG marker names, before the QGIS install locations |
 | `RGIS_SVG_FONT` | default font family for text inside SVGs |
 | `RGIS_REQUEST_TIMEOUT` | seconds before a request stops at the next layer and answers 503 (default 120; 0 = never) |
+| `RGIS_RASTER_BLOCK_CACHE_MB` | MB of raster input blocks (values after the GDAL/resampled read, before colouring) shared for 10 s between layers and concurrent requests with the same file, band, resampling, window and size, e.g. the topo hillshade read by 2-3 layers per metatile; output unchanged (default 256, 0 = off) |
 | `RGIS_RASTER_HIDPI=full` | render rasters at full density for HiDPI requests (see deliberate differences) |
 | `RGIS_SLOW_REQUEST_MS` | requests slower than this (or failing with 5xx) log their access line at warn instead of info (default 5000; 0 = never) |
 | `RUST_LOG` | log filter; `rgis::labels=debug` logs every placed label for diffing against QGIS; `info,rgis::access=warn` logs only slow/failed requests (`rgis::access=debug` adds a `request start` line per request) |

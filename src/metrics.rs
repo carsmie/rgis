@@ -132,6 +132,15 @@ static BLOCK_BYTES: LazyLock<IntGauge> = LazyLock::new(|| {
         .expect("static metric")
 });
 
+static RASTER_BLOCKS: LazyLock<IntCounterVec> = LazyLock::new(|| {
+    register_int_counter_vec!(
+        "rgis_raster_block_cache_total",
+        "Raster input blocks: hit = shared with another layer/request (raster::input_block)",
+        &["result"]
+    )
+    .expect("static metric")
+});
+
 /// SERVICE as a label: client input, so anything unknown collapses to `other`.
 fn service_label(service: &str) -> &'static str {
     match service {
@@ -284,6 +293,12 @@ pub fn remote_bytes(n: usize) {
 
 pub fn block_lookup(hit: bool) {
     if hit { &BLOCK_HIT } else { &BLOCK_MISS }.inc();
+}
+
+pub fn raster_block_cache(hit: bool) {
+    RASTER_BLOCKS
+        .with_label_values(&[if hit { "hit" } else { "miss" }])
+        .inc();
 }
 
 pub fn block_cache_size(bytes: usize) {

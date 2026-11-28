@@ -2802,6 +2802,10 @@ pub fn encode_png(pm: &Pixmap) -> Result<Vec<u8>> {
         // fdeflate: ~zlib level 1 speed (the QGIS fork serves PNG level 1); Balanced spent ~14%
         // of a dense lag21 render compressing.
         enc.set_compression(png::Compression::Fast);
+        // Up instead of Fast's Adaptive (5 filters tried per row, 7.6 % of seed CPU in a perf
+        // profile): 60 real layer responses encode in 48 % of the time at +9 % bytes. NoFilter
+        // is 13× larger: fdeflate relies on the filter. Lossless either way.
+        enc.set_filter(png::Filter::Up);
         let mut w = enc.write_header().map_err(fail)?;
         let mut sw = w.stream_writer().map_err(fail)?;
         let mut block = vec![0u8; stride * ENCODE_BLOCK_ROWS.min(pm.height() as usize)];
@@ -2822,6 +2826,71 @@ pub fn encode_png(pm: &Pixmap) -> Result<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Row filter for `encode_png` on real rGIS layer responses: time + size per filter, every
+    /// result decoded back. `RGIS_PNG_SAMPLES=dir cargo test --release --no-default-features png_filter_bench -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn png_filter_bench() {
+        let Ok(dir) = std::env::var("RGIS_PNG_SAMPLES") else {
+            return;
+        };
+        let decode = |b: &[u8]| {
+            let mut r = png::Decoder::new(std::io::Cursor::new(b))
+                .read_info()
+                .unwrap();
+            let mut buf = vec![0; r.output_buffer_size().unwrap()];
+            let i = r.next_frame(&mut buf).unwrap();
+            buf.truncate(i.buffer_size());
+            (buf, i.width, i.height, i.color_type)
+        };
+        let filters = [
+            ("Adaptive (now)", png::Filter::Adaptive),
+            ("Up", png::Filter::Up),
+            ("Sub", png::Filter::Sub),
+            ("NoFilter", png::Filter::NoFilter),
+            ("Paeth", png::Filter::Paeth),
+        ];
+        let mut tot = vec![(0u128, 0usize); filters.len()];
+        let mut n = 0;
+        for e in std::fs::read_dir(&dir).unwrap() {
+            let path = e.unwrap().path();
+            if path.extension().is_none_or(|x| x != "png") {
+                continue;
+            }
+            let (px, w, h, ct) = decode(&std::fs::read(&path).unwrap());
+            if ct != png::ColorType::Rgba {
+                continue;
+            }
+            n += 1;
+            for (k, (_, f)) in filters.iter().enumerate() {
+                let t = std::time::Instant::now();
+                let mut out = vec![];
+                for _ in 0..3 {
+                    out.clear();
+                    let mut enc = png::Encoder::new(&mut out, w, h);
+                    enc.set_color(png::ColorType::Rgba);
+                    enc.set_depth(png::BitDepth::Eight);
+                    enc.set_compression(png::Compression::Fast);
+                    enc.set_filter(*f);
+                    enc.write_header().unwrap().write_image_data(&px).unwrap();
+                }
+                tot[k].0 += t.elapsed().as_micros() / 3;
+                tot[k].1 += out.len();
+                assert_eq!(decode(&out).0, px, "{path:?} {k}");
+            }
+        }
+        println!("{n} RGBA responses (fdeflate, as encode_png):");
+        for (k, (name, _)) in filters.iter().enumerate() {
+            println!(
+                "  {name:15} {:7.1} ms total  {:6.1} MB  ({:5.1} % time, {:5.1} % size of now)  pixels identical",
+                tot[k].0 as f64 / 1e3,
+                tot[k].1 as f64 / 1e6,
+                100.0 * tot[k].0 as f64 / tot[0].0 as f64,
+                100.0 * tot[k].1 as f64 / tot[0].1 as f64
+            );
+        }
+    }
 
     /// The pre-2026-11-27 loop, kept as the reference for the table version.
     fn unpremultiplied_rgba_reference(pm: &Pixmap) -> Vec<u8> {

@@ -1307,7 +1307,7 @@ mod imp {
     }
 
     /// A band block as the renderer requests it from the provider.
-    fn input_block(
+    fn read_input_block(
         src: &RasterSource,
         rs: Option<&Resampling>,
         band: i32,
@@ -1321,6 +1321,129 @@ mod imp {
             return Ok(b);
         }
         provider_block(src, band, bbox, w, h)
+    }
+
+    /// Everything `read_input_block`'s result depends on: file, band, resampling, window (exact
+    /// bits), size. Equal keys → equal values, so sharing a block can't change a pixel.
+    type BlockKey = (String, i32, Option<(u32, u32, u64)>, [u64; 4], usize, usize);
+    type BlockCell = Arc<std::sync::OnceLock<Result<Arc<Block>, String>>>;
+
+    struct BlockEntry {
+        cell: BlockCell,
+        at: std::time::Instant,
+        bytes: usize,
+    }
+
+    #[derive(Default)]
+    struct BlockCache {
+        map: HashMap<BlockKey, BlockEntry>,
+        bytes: usize,
+    }
+
+    /// Input blocks shared between layers for a few seconds. The topo hillshade TIFF feeds 2-3
+    /// layers per metatile (lag09 sun, lag11 shadow: same window and cubic resampling, only the
+    /// colouring differs), and rMapproxy asks for lag09 and lag11 at the same moment.
+    static BLOCK_CACHE: LazyLock<Mutex<BlockCache>> = LazyLock::new(Default::default);
+    const BLOCK_TTL: std::time::Duration = std::time::Duration::from_secs(10);
+    /// `RGIS_RASTER_BLOCK_CACHE_MB` (default 256, 0 = off): f64 values + nodata flags, 9 B/px.
+    static BLOCK_CACHE_BYTES: LazyLock<usize> = LazyLock::new(|| {
+        std::env::var("RGIS_RASTER_BLOCK_CACHE_MB")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(256)
+            << 20
+    });
+
+    fn input_block(
+        src: &RasterSource,
+        rs: Option<&Resampling>,
+        band: i32,
+        bbox: &Rect,
+        w: usize,
+        h: usize,
+    ) -> Result<Arc<Block>> {
+        let bytes = w * h * 9;
+        if *BLOCK_CACHE_BYTES == 0 || bytes > *BLOCK_CACHE_BYTES / 4 {
+            return read_input_block(src, rs, band, bbox, w, h).map(Arc::new);
+        }
+        let key: BlockKey = (
+            src.name.clone(),
+            band,
+            rs.map(|r| (r.zoomed_in, r.zoomed_out, r.max_oversampling.to_bits())),
+            [
+                bbox.xmin.to_bits(),
+                bbox.ymin.to_bits(),
+                bbox.xmax.to_bits(),
+                bbox.ymax.to_bits(),
+            ],
+            w,
+            h,
+        );
+        let (cell, hit) = {
+            let mut c = BLOCK_CACHE.lock();
+            let now = std::time::Instant::now();
+            let mut freed = 0;
+            c.map.retain(|_, e| {
+                let keep = now.duration_since(e.at) < BLOCK_TTL;
+                if !keep {
+                    freed += e.bytes;
+                }
+                keep
+            });
+            c.bytes -= freed;
+            match c.map.get(&key) {
+                Some(e) => (e.cell.clone(), true),
+                None => {
+                    // Over budget: drop the oldest first (in-flight ones too; their readers keep
+                    // their Arc, only later sharing is lost).
+                    while c.bytes + bytes > *BLOCK_CACHE_BYTES {
+                        let Some(old) = c
+                            .map
+                            .iter()
+                            .min_by_key(|(_, e)| e.at)
+                            .map(|(k, _)| k.clone())
+                        else {
+                            break;
+                        };
+                        if let Some(e) = c.map.remove(&old) {
+                            c.bytes -= e.bytes;
+                        }
+                    }
+                    let cell = BlockCell::default();
+                    c.map.insert(
+                        key.clone(),
+                        BlockEntry {
+                            cell: cell.clone(),
+                            at: now,
+                            bytes,
+                        },
+                    );
+                    c.bytes += bytes;
+                    (cell, false)
+                }
+            }
+        };
+        crate::metrics::raster_block_cache(hit);
+        // Concurrent callers of one key block here until the first read is done.
+        match cell.get_or_init(|| {
+            read_input_block(src, rs, band, bbox, w, h)
+                .map(Arc::new)
+                .map_err(|e| format!("{e:#}"))
+        }) {
+            Ok(b) => Ok(b.clone()),
+            Err(e) => {
+                // Not cached: the next request reads again.
+                let mut c = BLOCK_CACHE.lock();
+                if c.map
+                    .get(&key)
+                    .is_some_and(|en| Arc::ptr_eq(&en.cell, &cell))
+                    && let Some(en) = c.map.remove(&key)
+                {
+                    c.bytes -= en.bytes;
+                }
+                Err(anyhow!("{e}"))
+            }
+        }
     }
 
     /// Premultiplied RGBA pixels (QgsRasterBlock of type ARGB32_Premultiplied).
@@ -1426,7 +1549,7 @@ mod imp {
                 opacity,
                 nodata_color,
             } => {
-                let mut blocks: Vec<Option<Block>> = vec![];
+                let mut blocks: Vec<Option<Arc<Block>>> = vec![];
                 for b in bands {
                     blocks.push(if *b > 0 {
                         Some(input_block(src, rs, *b, bbox, w, h)?)
