@@ -242,6 +242,24 @@ pub fn empty_image() {
     EMPTY_IMAGES.inc();
 }
 
+// Render phases outside the per-layer timer (wall time on the request thread): label registration
+// per layer, label placement + drawing (PAL), scaling to the requested size. With
+// rgis_layer_render_microseconds_total and rgis_png_encode_microseconds_total this splits a GetMap.
+static RENDER_PHASE: LazyLock<IntCounterVec> = LazyLock::new(|| {
+    register_int_counter_vec!(
+        "rgis_render_phase_microseconds_total",
+        "Time in render phases outside the layer timer (label_register, labels, scale)",
+        &["phase"]
+    )
+    .expect("static metric")
+});
+
+pub fn render_phase(phase: &str, took: Duration) {
+    RENDER_PHASE
+        .with_label_values(&[phase])
+        .inc_by(took.as_micros() as u64);
+}
+
 pub fn png_encoded(unpremultiply: Duration, deflate: Duration) {
     PNG_ENCODE
         .with_label_values(&["unpremultiply"])

@@ -413,6 +413,7 @@ pub fn render(jobs: &[LayerJob], ms: &MapSettings) -> Result<Pixmap> {
         crate::server::note_layer("labels");
         let started = std::time::Instant::now();
         engine.draw(&mut pm);
+        crate::metrics::render_phase("labels", started.elapsed());
         debug!("labeling took {:?}", started.elapsed());
     }
     Ok(pm)
@@ -578,6 +579,7 @@ fn render_layers(
         );
         crate::metrics::layer_rendered(&l.name, features.len(), started.elapsed());
         if let (true, Some(engine)) = (labeled, labels.as_mut()) {
+            let registering = std::time::Instant::now();
             // Labels are registered for rendered features (QgsVectorLayerRenderer::drawRenderer).
             let sources: Vec<crate::labeling::LabelSource> = features
                 .iter()
@@ -594,6 +596,7 @@ fn render_layers(
                 })
                 .collect();
             engine.register_layer(l, &sources, &layer_vars(l, ms, scale), order);
+            crate::metrics::render_phase("label_register", registering.elapsed());
         }
     }
     Ok(())

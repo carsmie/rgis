@@ -324,7 +324,9 @@ fn get_map(ctx: &Context, version: &str) -> Result<Response, OwsError> {
     let t = std::time::Instant::now();
     let pm = render::render(&jobs, &ms)
         .map_err(|e| OwsError::internal(format!("Rendering error : '{e:#}'")))?;
+    let scaling = std::time::Instant::now();
     let pm = render::scale(&pm, requested.0, requested.1);
+    crate::metrics::render_phase("scale", scaling.elapsed());
     let rendered = t.elapsed();
     if render::is_fully_transparent(&pm) {
         // Nothing drawn: a cached PNG instead of un-premultiplying and deflating zeros; the
