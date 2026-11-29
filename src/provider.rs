@@ -647,21 +647,22 @@ async fn fetch(
             body,
         })
     }
+    let file = crate::metrics::remote_file_label(url);
     let mut waits = backoff.iter();
     loop {
         let error = match attempt(get()).await {
             Ok(f) if f.status.is_success() || f.status == reqwest::StatusCode::NOT_MODIFIED => {
-                crate::metrics::remote_request("ok");
-                crate::metrics::remote_bytes(f.len());
+                crate::metrics::remote_request("ok", &file);
+                crate::metrics::remote_bytes(f.len(), &file);
                 return Ok(f);
             }
             Ok(f) if !transient_status(f.status) => {
-                crate::metrics::remote_request("error");
+                crate::metrics::remote_request("error", &file);
                 bail!("HTTP {} from {url}", f.status);
             }
             Ok(f) => anyhow!("HTTP {} from {url}", f.status),
             Err(e) if e.is_builder() => {
-                crate::metrics::remote_request("error");
+                crate::metrics::remote_request("error", &file);
                 return Err(e.into());
             }
             Err(e) => e.into(),
@@ -671,10 +672,10 @@ async fn fetch(
             .map(|d| jittered(*d))
             .filter(|w| deadline.is_none_or(|d| Instant::now() + *w < d));
         let Some(wait) = wait else {
-            crate::metrics::remote_request("error");
+            crate::metrics::remote_request("error", &file);
             return Err(error);
         };
-        crate::metrics::remote_request("retry");
+        crate::metrics::remote_request("retry", &file);
         warn!("{error:#}; retrying in {wait:?}");
         tokio::time::sleep(wait).await;
     }
@@ -777,6 +778,8 @@ pub struct HttpFile {
     id: u64,
     /// GCS canonical resource (`/bucket/object`) when requests are HMAC-signed (/vsigs/).
     gcs_resource: Option<String>,
+    /// rgis_remote_logical_bytes_total{file} for this file, resolved once (hot read path).
+    logical: prometheus::IntCounter,
 }
 
 /// Open remote files by (URL, ETag or length): the topo projects point dozens of layers at the
@@ -962,6 +965,9 @@ impl HttpFile {
             client: http_client().expect("client built in probe"),
             id: NEXT_FILE_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             gcs_resource,
+            logical: crate::metrics::remote_logical_counter(&crate::metrics::remote_file_label(
+                url,
+            )),
         }
     }
 
@@ -1291,6 +1297,7 @@ impl Read for HttpReader {
         let len = buf.len().min(block.len() - off);
         buf[..len].copy_from_slice(&block[off..off + len]);
         self.pos += len as u64;
+        self.file.logical.inc_by(len as u64);
         Ok(len)
     }
 }
@@ -1980,6 +1987,72 @@ mod tests {
         let (url, n) = scripted(vec![Step::Answer(UNAVAILABLE)]).await;
         assert!(get(&url, Some(Instant::now())).await.is_err());
         assert_eq!(calls(&n), 1);
+    }
+
+    /// Per-file accounting: fetched bytes (network) vs logical bytes (what the decoder read,
+    /// cache hits included), labelled with the FlatGeobuf's name.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn remote_bytes_are_counted_per_file() {
+        let data: &'static [u8] = Box::leak(
+            (0..600_000u32)
+                .map(|i| i as u8)
+                .collect::<Vec<u8>>()
+                .into_boxed_slice(),
+        );
+        let (base, _) = scripted(vec![Step::Ranges(data)]).await;
+        let url = format!("{base}_metrics_test.fgb");
+        let label = crate::metrics::remote_file_label(&url);
+        assert_eq!(label, "f_metrics_test.fgb");
+        let value = move |name: &str| -> u64 {
+            prometheus::gather()
+                .iter()
+                .filter(|m| m.name() == name)
+                .flat_map(|m| m.get_metric().iter())
+                .filter(|m| {
+                    m.get_label()
+                        .iter()
+                        .any(|l| l.name() == "file" && l.value() == label)
+                })
+                .map(|m| m.get_counter().get_value() as u64)
+                .sum()
+        };
+        let (fetched, logical) = tokio::task::spawn_blocking(move || {
+            let f = Arc::new(HttpFile::open(&url).unwrap());
+            let mut r = HttpReader::new(f);
+            let mut buf = [0u8; 100];
+            for _ in 0..2 {
+                r.seek(SeekFrom::Start(10)).unwrap();
+                r.read_exact(&mut buf).unwrap();
+                assert_eq!(buf[0], 10);
+            }
+            (
+                value("rgis_remote_bytes_total"),
+                value("rgis_remote_logical_bytes_total"),
+            )
+        })
+        .await
+        .unwrap();
+        // 1-byte probe + one 256 KB block; the second read is a cache hit.
+        assert_eq!(fetched, 1 + BLOCK);
+        assert_eq!(logical, 200);
+    }
+
+    #[test]
+    fn remote_file_labels() {
+        use crate::metrics::remote_file_label as l;
+        assert_eq!(
+            l("https://storage.googleapis.com/b/arealdekke/n50_arealdekke_flate.fgb"),
+            "n50_arealdekke_flate.fgb"
+        );
+        assert_eq!(
+            l("https://storage.googleapis.com/b/x/Y.FGB?alt=media"),
+            "Y.FGB"
+        );
+        assert_eq!(
+            l("https://storage.googleapis.com/b/QGS/farge/lag09.qgs"),
+            "project"
+        );
+        assert_eq!(l("https://example.org/data.geojson"), "other");
     }
 
     #[tokio::test]

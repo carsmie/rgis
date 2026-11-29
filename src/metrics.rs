@@ -107,14 +107,29 @@ static REMOTE_REQUESTS: LazyLock<IntCounterVec> = LazyLock::new(|| {
     register_int_counter_vec!(
         "rgis_remote_requests_total",
         "HTTP attempts on remote files: ok, retry (failed, will retry), error (gave up)",
-        &["result"]
+        &["result", "file"]
     )
     .expect("static metric")
 });
-/// Bytes read from remote files: with GCS this is the egress bill.
-static REMOTE_BYTES: LazyLock<IntCounter> = LazyLock::new(|| {
-    register_int_counter!("rgis_remote_bytes_total", "Bytes read from remote files")
-        .expect("static metric")
+/// Bytes read from remote files: with GCS this is the egress bill. Rasters are not in it (GDAL
+/// reads /vsigs/ itself); this is rGIS's own reader: FlatGeobuf, projects.
+static REMOTE_BYTES: LazyLock<IntCounterVec> = LazyLock::new(|| {
+    register_int_counter_vec!(
+        "rgis_remote_bytes_total",
+        "Bytes fetched from remote files by rGIS's reader (FlatGeobuf, projects; not GDAL rasters)",
+        &["file"]
+    )
+    .expect("static metric")
+});
+/// What the decoders read from remote files (cache hits included): fetched / logical per file
+/// shows over-reading (> 1: whole 256 KB blocks for a few features) or cache reuse (< 1).
+static REMOTE_LOGICAL_BYTES: LazyLock<IntCounterVec> = LazyLock::new(|| {
+    register_int_counter_vec!(
+        "rgis_remote_logical_bytes_total",
+        "Bytes the decoders read from remote files, from cache or network",
+        &["file"]
+    )
+    .expect("static metric")
 });
 static BLOCKS: LazyLock<IntCounterVec> = LazyLock::new(|| {
     register_int_counter_vec!(
@@ -282,13 +297,34 @@ pub fn gate_waited(took: Duration) {
     GATE_WAIT.observe(took.as_secs_f64());
 }
 
-/// `result`: ok, retry or error.
-pub fn remote_request(result: &'static str) {
-    REMOTE_REQUESTS.with_label_values(&[result]).inc();
+/// `file` label of a remote URL: the FlatGeobuf's file name (a few hundred at most), `project`
+/// for project files, else `other`, so the label set stays small.
+pub fn remote_file_label(url: &str) -> String {
+    let path = url.split(['?', '#']).next().unwrap_or(url);
+    let name = path.rsplit('/').next().unwrap_or(path);
+    let lower = name.to_ascii_lowercase();
+    if lower.ends_with(".fgb") {
+        name.to_string()
+    } else if lower.ends_with(".qgs") || lower.ends_with(".qlr") || lower.ends_with(".qgz") {
+        "project".into()
+    } else {
+        "other".into()
+    }
 }
 
-pub fn remote_bytes(n: usize) {
-    REMOTE_BYTES.inc_by(n as u64);
+/// `result`: ok, retry or error.
+pub fn remote_request(result: &'static str, file: &str) {
+    REMOTE_REQUESTS.with_label_values(&[result, file]).inc();
+}
+
+pub fn remote_bytes(n: usize, file: &str) {
+    REMOTE_BYTES.with_label_values(&[file]).inc_by(n as u64);
+}
+
+/// The logical-bytes counter of one file, resolved once: the read path is hot (every decoder
+/// read), so it must not do a label lookup per call.
+pub fn remote_logical_counter(file: &str) -> IntCounter {
+    REMOTE_LOGICAL_BYTES.with_label_values(&[file])
 }
 
 pub fn block_lookup(hit: bool) {
