@@ -34,10 +34,19 @@ RUN touch src/main.rs src/lib.rs \
 FROM scratch AS extra-fonts
 
 FROM ghcr.io/osgeo/gdal:ubuntu-small-${GDAL_VERSION}
+# Cache-buster for the upgrade below: unchanged instruction + base digest let a layer cache (CI's
+# cache-from: gha) replay a months-old upgrade, so Trivy saw fixed CVEs. CI passes the build date.
+ARG APT_UPGRADE_STAMP=
 # The tnt-qgis image's font packages (minus CJK), so labels resolve to the same faces; Kartverket's
 # own come via extra-fonts. Qt falls back to fontconfig's sans-serif (Noto Sans), rgis to
 # RGIS_LABEL_FONT.
-RUN apt-get update \
+# Python (GDAL's Python bindings + numpy) is unused: rgis links libgdal only, which doesn't need it.
+RUN echo "apt upgrade ${APT_UPGRADE_STAMP:-uncached}" \
+ && apt-get update \
+ && apt-get purge -y --auto-remove python-is-python3 python3 python3-minimal python3-numpy \
+      python3-numpy-dev python3.14 python3.14-minimal libpython3-stdlib libpython3.14 \
+      libpython3.14-minimal libpython3.14-stdlib \
+ && rm -rf /usr/lib/python3 /usr/lib/python3.14 /usr/local/lib/python3* \
  && apt-get upgrade -y --no-install-recommends \
  && apt-get install -y --no-install-recommends libtcmalloc-minimal4t64 \
       fonts-dejavu fonts-dejavu-core fonts-dejavu-extra \
