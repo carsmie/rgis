@@ -2111,15 +2111,15 @@ mod tests {
     fn remote_file_labels() {
         let l = |u: &str| crate::metrics::file_label(u, true);
         assert_eq!(
-            l("https://storage.googleapis.com/b/arealdekke/n50_arealdekke_flate.fgb"),
-            "n50_arealdekke_flate.fgb"
+            l("https://storage.googleapis.com/b/landcover/landcover_areas.fgb"),
+            "landcover_areas.fgb"
         );
         assert_eq!(
             l("https://storage.googleapis.com/b/x/Y.FGB?alt=media"),
             "Y.FGB"
         );
         assert_eq!(
-            l("https://storage.googleapis.com/b/QGS/farge/lag09.qgs"),
+            l("https://storage.googleapis.com/b/projects/water.qgs"),
             "project"
         );
         assert_eq!(l("https://example.org/data.geojson"), "other");
