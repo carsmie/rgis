@@ -124,6 +124,11 @@ fn parse_uri(ds: &str) -> Uri {
 }
 
 impl Provider {
+    /// Its remote file changed since open (see HttpFile::etag): reopen to read the new version.
+    pub fn is_stale(&self) -> bool {
+        matches!(&self.kind, Kind::Fgb(FgbSource::Http(f)) if f.is_stale())
+    }
+
     pub fn open(base_dir: &Path, provider_key: &str, datasource: &str) -> Result<Provider> {
         if provider_key == "postgres" {
             let (pg, fields, description) = crate::postgis::PgSource::open(datasource)?;
@@ -656,6 +661,11 @@ async fn fetch(
                 crate::metrics::remote_bytes(f.len(), &file);
                 return Ok(f);
             }
+            // Only block reads send If-Match: the object was overwritten since open.
+            Ok(f) if f.status == reqwest::StatusCode::PRECONDITION_FAILED => {
+                crate::metrics::remote_request("error", &file);
+                return Err(ObjectChanged(url.to_string()).into());
+            }
             Ok(f) if !transient_status(f.status) => {
                 crate::metrics::remote_request("error", &file);
                 bail!("HTTP {} from {url}", f.status);
@@ -780,6 +790,30 @@ pub struct HttpFile {
     gcs_resource: Option<String>,
     /// rgis_remote_logical_bytes_total{file} for this file, resolved once (hot read path).
     logical: prometheus::IntCounter,
+    /// Version probed at open, sent as If-Match on block reads: an object overwritten in place
+    /// answers 412 instead of new bytes at the old header's offsets (garbage FlatGeobuf decodes,
+    /// multi-GB allocations; prod seed OOMs 2026-12-15). Weak ETags can't If-Match: None.
+    etag: Option<String>,
+    /// Set on a 412: the object changed since open. MapLayer::provider reopens on it.
+    stale: std::sync::atomic::AtomicBool,
+}
+
+/// A remote object changed since it was opened (If-Match → 412). Never ignored as a rendering
+/// error: a tile without the layer would be cached.
+#[derive(Debug)]
+pub struct ObjectChanged(pub String);
+
+impl std::fmt::Display for ObjectChanged {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} changed since it was opened", self.0)
+    }
+}
+
+impl std::error::Error for ObjectChanged {}
+
+/// Whether `e` (anywhere in its chain) is an ObjectChanged.
+pub fn is_object_changed(e: &anyhow::Error) -> bool {
+    e.chain().any(|c| c.is::<ObjectChanged>())
 }
 
 /// Open remote files by (URL, ETag or length): the topo projects point dozens of layers at the
@@ -926,8 +960,8 @@ pub(crate) fn run<T: Send + 'static>(
 impl HttpFile {
     #[cfg(test)]
     fn open(url: &str) -> Result<HttpFile> {
-        let (len, _) = Self::probe(&http_client()?, url, None)?;
-        Ok(Self::new(url, len, None))
+        let (len, etag) = Self::probe(&http_client()?, url, None)?;
+        Ok(Self::new(url, len, None, etag))
     }
 
     /// The open file for a URL (shared, see OPEN_FILES).
@@ -945,20 +979,27 @@ impl HttpFile {
     /// a republished object gets fresh blocks) or open it.
     fn shared_with(url: &str, gcs_resource: Option<String>) -> Result<Arc<HttpFile>> {
         let (len, etag) = Self::probe(&http_client()?, url, gcs_resource.as_deref())?;
-        let key = (url.to_string(), etag.unwrap_or_else(|| len.to_string()));
+        let key = (
+            url.to_string(),
+            etag.clone().unwrap_or_else(|| len.to_string()),
+        );
         let mut open = OPEN_FILES.lock();
-        if let Some(f) = open.get(&key).and_then(std::sync::Weak::upgrade) {
+        if let Some(f) = open
+            .get(&key)
+            .and_then(std::sync::Weak::upgrade)
+            .filter(|f| !f.is_stale())
+        {
             debug!("reusing open {url}");
             return Ok(f);
         }
         open.retain(|_, w| w.strong_count() > 0);
-        let f = Arc::new(Self::new(url, len, gcs_resource));
+        let f = Arc::new(Self::new(url, len, gcs_resource, etag));
         open.insert(key, Arc::downgrade(&f));
         info!("opened {url} ({len} bytes)");
         Ok(f)
     }
 
-    fn new(url: &str, len: u64, gcs_resource: Option<String>) -> HttpFile {
+    fn new(url: &str, len: u64, gcs_resource: Option<String>, etag: Option<String>) -> HttpFile {
         HttpFile {
             url: url.to_string(),
             len,
@@ -968,7 +1009,14 @@ impl HttpFile {
             logical: crate::metrics::remote_logical_counter(&crate::metrics::remote_file_label(
                 url,
             )),
+            etag: etag.filter(|e| !e.starts_with("W/")),
+            stale: std::sync::atomic::AtomicBool::new(false),
         }
+    }
+
+    /// The object changed since this file was opened (a block read got 412).
+    pub fn is_stale(&self) -> bool {
+        self.stale.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Length and ETag of a remote object (a 1-byte range read).
@@ -1009,7 +1057,7 @@ impl HttpFile {
         c: reqwest::Client,
         u: String,
         r: Option<String>,
-        (id, len): (u64, u64),
+        (id, len, etag): (u64, u64, Option<String>),
         (first, count): (u64, u64),
         backoff: &'static [Duration],
         deadline: Option<Instant>,
@@ -1018,7 +1066,14 @@ impl HttpFile {
         let start = first * BLOCK;
         let end = ((first + count) * BLOCK).min(len) - 1;
         let range = format!("bytes={start}-{end}");
-        let get = || gcs_get(&c, &u, r.as_deref()).header("Range", &range);
+        // GOOG1 signs neither header (as If-None-Match for projects).
+        let get = || {
+            let req = gcs_get(&c, &u, r.as_deref()).header("Range", &range);
+            match &etag {
+                Some(e) => req.header("If-Match", e),
+                None => req,
+            }
+        };
         let f = fetch(get, &u, backoff, deadline).await?;
         let mut cache = BLOCK_CACHE.lock();
         let mut head = None;
@@ -1093,17 +1148,19 @@ impl HttpFile {
             self.client.clone(),
             self.url.clone(),
             self.gcs_resource.clone(),
-            (self.id, self.len),
+            (self.id, self.len, self.etag.clone()),
         );
         let deadline = crate::server::deadline();
         let _ = run(async move {
             let limit = Arc::new(tokio::sync::Semaphore::new(8));
             let mut set = tokio::task::JoinSet::new();
             for run in runs {
-                let (c, u, r, limit) = (c.clone(), u.clone(), r.clone(), limit.clone());
+                let (c, u, r, limit, file) =
+                    (c.clone(), u.clone(), r.clone(), limit.clone(), file.clone());
                 set.spawn(async move {
                     let _permit = limit.acquire_owned().await.ok()?;
-                    // No retries: the on-demand read retries what this leaves behind.
+                    // No retries: the on-demand read retries what this leaves behind (a 412
+                    // there marks the file stale).
                     Self::fetch_into_cache(c, u, r, file, run, &[], deadline)
                         .await
                         .ok()
@@ -1148,7 +1205,7 @@ impl HttpFile {
             self.client.clone(),
             self.url.clone(),
             self.gcs_resource.clone(),
-            (self.id, self.len),
+            (self.id, self.len, self.etag.clone()),
         );
         let deadline = crate::server::deadline();
         let head = run(Self::fetch_into_cache(
@@ -1159,7 +1216,16 @@ impl HttpFile {
             (n, count),
             &RETRY_BACKOFF,
             deadline,
-        ))?;
+        ))
+        .inspect_err(|e| {
+            if is_object_changed(e) {
+                self.stale.store(true, std::sync::atomic::Ordering::Relaxed);
+                warn!(
+                    "{} changed since it was opened; layers using it reopen",
+                    self.url
+                );
+            }
+        })?;
         debug!("vsicurl: fetched blocks {n}+{count} of {}", self.url);
         ra.0 = n + count;
         Ok(head)
@@ -2074,6 +2140,26 @@ mod tests {
         .unwrap();
         assert_eq!(block.as_slice(), b"data");
         assert_eq!(calls(&n), 3);
+    }
+
+    #[tokio::test]
+    async fn republished_object_fails_block_reads_and_goes_stale() {
+        // Open with an ETag, then GCS-like 412 for the block read: an error, not new bytes.
+        const TAGGED: &str = "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-3/4\r\nETag: \"v1\"\r\nContent-Length: 4\r\nConnection: close\r\n\r\ndata";
+        const CHANGED: &str =
+            "HTTP/1.1 412 Precondition Failed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+        let (url, n) = scripted(vec![Step::Answer(TAGGED), Step::Answer(CHANGED)]).await;
+        let (stale, err) = tokio::task::spawn_blocking(move || {
+            let f = HttpFile::open(&url).unwrap();
+            assert_eq!(f.etag.as_deref(), Some("\"v1\""));
+            let e = f.block(0, &mut (u64::MAX, 1)).unwrap_err();
+            (f.is_stale(), e)
+        })
+        .await
+        .unwrap();
+        assert!(is_object_changed(&err), "{err:#}");
+        assert!(stale);
+        assert_eq!(calls(&n), 2, "412 is not retried");
     }
 
     #[test]

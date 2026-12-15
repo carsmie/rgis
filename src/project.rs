@@ -110,7 +110,8 @@ impl MapLayer {
         // opening (or failing to open) the same source.
         let mut slot = self.provider.lock();
         let stale = match slot.as_ref() {
-            Some((_, Ok(_))) => false,
+            // Republished in place: reopen probes the new version (new HttpFile, fresh blocks).
+            Some((_, Ok(p))) => p.is_stale(),
             Some((at, Err(_))) => at.elapsed() >= PROVIDER_RETRY,
             None => true,
         };

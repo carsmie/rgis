@@ -544,8 +544,18 @@ fn render_layers(
             features_for_drawing(l, ms, job.filter.as_ref(), labeled)
         });
         k += 1;
+        // File republished mid-read: once more, on the reopened provider (MapLayer::provider).
+        let read = match read {
+            Err(e) if crate::provider::is_object_changed(&e) => {
+                features_for_drawing(l, ms, job.filter.as_ref(), labeled)
+            }
+            r => r,
+        };
         let features = match read {
             Ok(f) => f,
+            // Not ignorable: the tile would be cached without this layer. Fail it; the caller
+            // retries against the new version.
+            Err(e) if crate::provider::is_object_changed(&e) => return Err(e),
             // QgsServerSettings::ignoreRenderingErrors
             Err(e) if ignore_rendering_errors() => {
                 warn_ignored(&e);
