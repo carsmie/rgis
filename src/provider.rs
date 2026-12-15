@@ -2066,9 +2066,13 @@ mod tests {
                 .into_boxed_slice(),
         );
         let (base, _) = scripted(vec![Step::Ranges(data)]).await;
-        let url = format!("{base}_metrics_test.fgb");
+        // Own folder too: without RGIS_METRICS_DETAIL the label is the folder, still unique.
+        let url = format!("{base}_metrics_dir/metrics_test.fgb");
         let label = crate::metrics::remote_file_label(&url);
-        assert_eq!(label, "f_metrics_test.fgb");
+        assert!(
+            label == "metrics_test.fgb" || label == "f_metrics_dir/",
+            "{label}"
+        );
         let value = move |name: &str| -> u64 {
             prometheus::gather()
                 .iter()
@@ -2105,7 +2109,7 @@ mod tests {
 
     #[test]
     fn remote_file_labels() {
-        use crate::metrics::remote_file_label as l;
+        let l = |u: &str| crate::metrics::file_label(u, true);
         assert_eq!(
             l("https://storage.googleapis.com/b/arealdekke/n50_arealdekke_flate.fgb"),
             "n50_arealdekke_flate.fgb"

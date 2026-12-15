@@ -1,5 +1,8 @@
 //! Prometheus metrics on their own port (RGIS_METRICS_ADDR), off the public ingress. Labels are
 //! fixed sets or project layer names: client input as a label would mint unlimited series.
+//! Per-file and per-layer labels only with RGIS_METRICS_DETAIL=1: × pods (and HPA pod churn)
+//! a deployment with hundreds of files and layers gets most of its series from them. Off, `file`
+//! is the FlatGeobuf's folder and `layer` the project.
 
 use std::sync::LazyLock;
 use std::time::Duration;
@@ -9,6 +12,12 @@ use prometheus::{
     register_histogram, register_histogram_vec, register_int_counter, register_int_counter_vec,
     register_int_gauge,
 };
+
+/// RGIS_METRICS_DETAIL=1 (or true): label remote reads by file and renders by layer, not by
+/// folder and project.
+static DETAIL: LazyLock<bool> = LazyLock::new(|| {
+    std::env::var("RGIS_METRICS_DETAIL").is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+});
 
 const REQUEST_BUCKETS: &[f64] = &[
     0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0, 60.0, 120.0,
@@ -232,6 +241,13 @@ pub fn overrun() {
 }
 
 pub fn layer_rendered(layer: &str, features: usize, took: Duration) {
+    let project;
+    let layer = if *DETAIL {
+        layer
+    } else {
+        project = crate::server::current_project();
+        project.as_str()
+    };
     LAYER_SECONDS
         .with_label_values(&[layer])
         .inc_by(took.as_micros() as u64);
@@ -297,14 +313,27 @@ pub fn gate_waited(took: Duration) {
     GATE_WAIT.observe(took.as_secs_f64());
 }
 
-/// `file` label of a remote URL: the FlatGeobuf's file name (a few hundred at most), `project`
-/// for project files, else `other`, so the label set stays small.
+/// `file` label of a remote URL: the FlatGeobuf's file name (a few hundred at most) or, without
+/// RGIS_METRICS_DETAIL, its folder (`<folder>/`), `project` for project files, else `other`.
 pub fn remote_file_label(url: &str) -> String {
+    file_label(url, *DETAIL)
+}
+
+pub(crate) fn file_label(url: &str, detail: bool) -> String {
     let path = url.split(['?', '#']).next().unwrap_or(url);
     let name = path.rsplit('/').next().unwrap_or(path);
     let lower = name.to_ascii_lowercase();
     if lower.ends_with(".fgb") {
-        name.to_string()
+        if detail {
+            name.to_string()
+        } else {
+            // Parent folder; bucket-root files (or a bare name) are `/`.
+            let mut segs = path.rsplit('/').skip(1);
+            match (segs.next(), segs.next()) {
+                (Some(dir), Some(_)) if !dir.is_empty() && !dir.contains(':') => format!("{dir}/"),
+                _ => "/".into(),
+            }
+        }
     } else if lower.ends_with(".qgs") || lower.ends_with(".qlr") || lower.ends_with(".qgz") {
         "project".into()
     } else {
@@ -371,5 +400,22 @@ mod tests {
         assert_eq!(service_label("WMS"), "WMS");
         assert_eq!(service_label("<script>"), "other");
         assert_eq!(service_label(""), "none");
+    }
+
+    #[test]
+    fn file_label_detail_only_on_request() {
+        let u = "https://example.org/bucket/roads/roads_major.fgb?x=1";
+        assert_eq!(file_label(u, true), "roads_major.fgb");
+        assert_eq!(file_label(u, false), "roads/");
+        assert_eq!(
+            file_label("https://example.org/bucket/top.fgb", false),
+            "bucket/"
+        );
+        assert_eq!(file_label("top.fgb", false), "/");
+        assert_eq!(
+            file_label("https://example.org/projects/water.qgs", false),
+            "project"
+        );
+        assert_eq!(file_label("https://h/x.tif", true), "other");
     }
 }

@@ -267,6 +267,21 @@ thread_local! {
     static SHED_EPISODE: Cell<Option<u64>> = const { Cell::new(None) };
     /// The request on this thread, for note_layer.
     static CURRENT: std::cell::RefCell<Option<Arc<InFlight>>> = const { std::cell::RefCell::new(None) };
+    /// File stem of the project this thread's request loaded: the grouped `layer` metrics label.
+    /// Only loaded projects (files in the projects dir), never raw MAP input, so the set is bounded.
+    static PROJECT: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
+}
+
+/// Project of the request on this thread (`none` outside one).
+pub(crate) fn current_project() -> String {
+    PROJECT.with(|p| {
+        let p = p.borrow();
+        if p.is_empty() {
+            "none".into()
+        } else {
+            p.clone()
+        }
+    })
 }
 
 /// An in-flight request as the memory guard logs it: a dying pod's last WARN names what ran, and
@@ -317,6 +332,7 @@ impl Drop for InFlightGuard {
     fn drop(&mut self) {
         IN_FLIGHT.lock().remove(&self.0);
         CURRENT.with(|c| *c.borrow_mut() = None);
+        PROJECT.with(|p| p.borrow_mut().clear());
     }
 }
 
@@ -684,6 +700,14 @@ impl Server {
             })?),
             None => None,
         };
+        if let Some(p) = &project {
+            let stem = p
+                .path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("other");
+            PROJECT.with(|c| *c.borrow_mut() = stem.to_string());
+        }
         if service.is_empty() {
             // No SERVICE: try an OGC API (QgsServiceRegistry::apiForRequest).
             if let Some((_, api)) = self.apis.iter().find(|(root, _)| {
