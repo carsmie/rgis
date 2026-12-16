@@ -573,12 +573,38 @@ const READ_TIMEOUT: Duration = Duration::from_secs(30);
 #[cfg(test)]
 const READ_TIMEOUT: Duration = Duration::from_millis(200);
 
-fn http_client() -> reqwest::Result<reqwest::Client> {
+/// Idle keep-alive sockets kept per host (RGIS_HTTP_MAX_IDLE, default 32). In-flight reads are
+/// bounded by RGIS_HTTP_INFLIGHT_MB / 4 MB read-ahead, so more idle ones only hold NAT/peer state.
+fn max_idle() -> usize {
+    std::env::var("RGIS_HTTP_MAX_IDLE")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(32)
+}
+
+fn build_http_client() -> reqwest::Result<reqwest::Client> {
     reqwest::Client::builder()
         .user_agent(concat!("rGIS/", env!("CARGO_PKG_VERSION")))
         .connect_timeout(CONNECT_TIMEOUT)
         .read_timeout(READ_TIMEOUT)
+        .pool_max_idle_per_host(max_idle())
         .build()
+}
+
+/// One client (= one connection pool) per process. A client per open file kept a pool per
+#[cfg(not(test))]
+fn http_client() -> Result<reqwest::Client> {
+    static CLIENT: LazyLock<std::result::Result<reqwest::Client, String>> =
+        LazyLock::new(|| build_http_client().map_err(|e| format!("{e:#}")));
+    CLIENT
+        .clone()
+        .map_err(|e| anyhow!("cannot build http client: {e}"))
+}
+
+/// Tests: fresh per call, each #[tokio::test] has its own runtime and pooled sockets die with it.
+#[cfg(test)]
+fn http_client() -> Result<reqwest::Client> {
+    Ok(build_http_client()?)
 }
 
 /// A delay stretched by up to 50 %, so reads that failed together don't retry together.
