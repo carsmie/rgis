@@ -252,8 +252,9 @@ impl Parser {
                 self.p += 1;
                 return Ok(Expr::IsNull(Box::new(l), neg));
             }
+            // QGIS IS / IS NOT are null-safe: NULL IS NOT 'U' is true, not NULL.
             let r = self.concat()?;
-            let e = Expr::Binary("=", Box::new(l), Box::new(r));
+            let e = Expr::Binary("IS", Box::new(l), Box::new(r));
             return Ok(if neg {
                 Expr::Unary("NOT", Box::new(e))
             } else {
@@ -482,6 +483,11 @@ impl Expr {
                             Value::String(to_str(&lv) + &to_str(&rv))
                         }
                     }
+                    "IS" => Value::Bool(match (lv.is_null(), rv.is_null()) {
+                        (true, true) => true,
+                        (false, false) => compare(&lv, &rv) == Some(std::cmp::Ordering::Equal),
+                        _ => false,
+                    }),
                     "LIKE" | "ILIKE" => {
                         if lv.is_null() || rv.is_null() {
                             return Value::Null;
@@ -726,6 +732,13 @@ mod tests {
             (r#"NOT ("pop" < 100)"#, true),
             (r#""NAME" || '!' = 'Norway!'"#, true),
             ("name ILIKE 'NOR_AY'", true),
+            // Null-safe IS / IS NOT (lag21 AnnenBygning has medium NULL).
+            (r#""note" IS NOT 'U'"#, true),
+            (r#""note" IS 'U'"#, false),
+            (r#""NAME" IS NOT 'Norway'"#, false),
+            (r#""NAME" IS 'Norway'"#, true),
+            (r#""note" IS "note""#, true),
+            (r#""note" = 'U'"#, false),
         ] {
             assert_eq!(Expr::parse(e).unwrap().matches(&a), want, "{e}");
         }
