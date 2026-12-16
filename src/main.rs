@@ -38,7 +38,7 @@ ENVIRONMENT:
                                only slow and failed requests are logged
     RGIS_HTTP_CACHE_MB         remote-file block cache size (default 256)
     RGIS_HTTP_INFLIGHT_MB      remote reads in flight, not yet cached, process-wide (default 64)
-    RGIS_HTTP_MAX_IDLE         idle keep-alive sockets kept per remote host, one pool per process (default 32)
+    RGIS_HTTP_MAX_IDLE         idle keep-alive sockets per HTTP/1.1 host (default 32); GCS uses HTTP/2
     RGIS_RELEASE_IDLE_SECS     return free heap to the OS after this many idle seconds
                                (default 5, 0 = off)
     RGIS_METRICS_ADDR          address for Prometheus GET /metrics (default: off); a separate

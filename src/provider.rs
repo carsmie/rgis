@@ -573,8 +573,8 @@ const READ_TIMEOUT: Duration = Duration::from_secs(30);
 #[cfg(test)]
 const READ_TIMEOUT: Duration = Duration::from_millis(200);
 
-/// Idle keep-alive sockets kept per host (RGIS_HTTP_MAX_IDLE, default 32). In-flight reads are
-/// bounded by RGIS_HTTP_INFLIGHT_MB / 4 MB read-ahead, so more idle ones only hold NAT/peer state.
+/// Idle keep-alive sockets kept per host (RGIS_HTTP_MAX_IDLE, default 32). Only matters for
+/// HTTP/1.1 hosts: HTTP/2 (GCS) multiplexes every read on one connection.
 fn max_idle() -> usize {
     std::env::var("RGIS_HTTP_MAX_IDLE")
         .ok()
@@ -588,10 +588,18 @@ fn build_http_client() -> reqwest::Result<reqwest::Client> {
         .connect_timeout(CONNECT_TIMEOUT)
         .read_timeout(READ_TIMEOUT)
         .pool_max_idle_per_host(max_idle())
+        // HTTP/2 via ALPN (GCS offers h2; plain-http test servers stay on 1.1). Over HTTP/1.1
+        // each in-flight range GET held its own socket: INFLIGHT_MB 192 = up to 768 per seed pod,
+        // ~420 open/pod + ~2 reconnects/s in prod 2026-12-16, idle cap or not.
+        // Adaptive windows: fixed 64 KB stream windows would throttle 4 MB read-aheads.
+        .http2_adaptive_window(true)
+        // One connection carries all reads: notice a dead one in ~30 s, not per-read timeouts.
+        .http2_keep_alive_interval(Duration::from_secs(20))
+        .http2_keep_alive_timeout(Duration::from_secs(10))
         .build()
 }
 
-/// One client (= one connection pool) per process. A client per open file kept a pool per
+/// One client (= one connection pool) per process; a client per open file kept a pool per file.
 #[cfg(not(test))]
 fn http_client() -> Result<reqwest::Client> {
     static CLIENT: LazyLock<std::result::Result<reqwest::Client, String>> =
